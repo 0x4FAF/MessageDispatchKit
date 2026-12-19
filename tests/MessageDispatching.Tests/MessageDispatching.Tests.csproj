@@ -17,6 +17,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="../../samples/TwoStage/Pipeline.cs" Link="TwoStage/Pipeline.cs" />
     <ProjectReference Include="..\..\src\MessageDispatching\MessageDispatching.csproj" />
   </ItemGroup>
 </Project>
