@@ -4,57 +4,29 @@ using System.Threading.Channels;
 
 namespace MessageDispatching;
 
+/// <summary>
+/// Serializes callbacks for equal keys while sharing workers across keys.
+/// Serialize all writes for equal keys across direct calls and bound writers.
+/// Changing producers requires a synchronized handoff. Different keys can
+/// be written concurrently. Each activation retains its initiating instance
+/// until drained. Keys are registered permanently and backlog is unbounded.
+/// </summary>
 public sealed class KeyedOrderedDispatcher<TKey, TMessage> : IAsyncDisposable
     where TKey : notnull
 {
-    private readonly record struct ReadyKey(TKey Key, long ReadyTimestamp);
-
     private sealed class KeyState
     {
-        // CAS-based spinlock guarding the scheduling state transitions below. Queue writes stay
-        // outside the gate (the channel is multi-writer-safe); see the ordering comment in
-        // Enqueue. Single-reader is guaranteed by the Active flag.
-        private int _gate;
-
-        public readonly Channel<TMessage> Queue = Channel.CreateUnbounded<TMessage>(
-            new UnboundedChannelOptions
-            {
-                SingleReader = true,
-                SingleWriter = false,
-                AllowSynchronousContinuations = false
-            });
-
-        // Count of queued messages not yet reserved by a worker. Mutated only inside Acquire():
-        // the channel's own Reader.Count is unsupported, so scheduling uses this counter.
-        public int UnreservedMessages;
-        public bool Active;
-
-        public Releaser Acquire()
-        {
-            var spinner = new SpinWait();
-            while (Interlocked.CompareExchange(ref _gate, 1, 0) != 0)
-            {
-                spinner.SpinOnce();
-            }
-
-            return new Releaser(this);
-        }
-
-        public readonly struct Releaser : IDisposable
-        {
-            private readonly KeyState _state;
-
-            internal Releaser(KeyState state) => _state = state;
-
-            public void Dispose() => Volatile.Write(ref _state._gate, 0);
-        }
+        internal readonly SegmentedSpscQueue<TMessage> Messages = new(256);
+        internal TKey ActivationKey = default!;
+        internal long Credits; // Published messages, including the current batch.
+        internal long ReadyTimestamp;
     }
 
     // Published as copy-on-write frozen snapshots: hot-path reads are lock-free once a key exists,
     // while the rare first enqueue for a new key takes the lock and publishes a rebuilt map.
     private readonly object _statesLock = new();
     private FrozenDictionary<TKey, KeyState> _states = FrozenDictionary<TKey, KeyState>.Empty;
-    private readonly Channel<ReadyKey> _readyKeys;
+    private readonly Channel<KeyState> _readyKeys;
     private readonly DispatcherOptions _options;
     private readonly Action<DispatcherScaleChange>? _scaleObserver;
     private readonly CancellationTokenSource _stopCts = new();
@@ -66,7 +38,11 @@ public sealed class KeyedOrderedDispatcher<TKey, TMessage> : IAsyncDisposable
     private readonly DispatcherLoadMonitor? _loadMonitor;
     private Task? _scaleController;
 
-    private long _pendingMessages;
+    // Close admission atomically with respect to in-flight writes and registrations.
+    private const long Closed = long.MinValue;
+    private long _admission = Closed;
+    private long PendingMessages => Volatile.Read(ref _admission) & long.MaxValue;
+    private bool Accepting => Volatile.Read(ref _admission) >= 0;
     private long _completedMessages;
     private long _scaleUpCount;
     private long _scaleDownCount;
@@ -83,7 +59,6 @@ public sealed class KeyedOrderedDispatcher<TKey, TMessage> : IAsyncDisposable
     private double _smoothedThroughput;
     private IKeyedMessageHandler<TKey, TMessage>? _handler;
     private bool _started;
-    private bool _accepting;
     private bool _completed;
     private bool _disposed;
 
@@ -98,10 +73,8 @@ public sealed class KeyedOrderedDispatcher<TKey, TMessage> : IAsyncDisposable
         _capacityLimit = _scalingPolicy?.CapacityLimit ?? _options.Parallelism;
         _loadMonitor = _options.IsDynamicScalingEnabled ? new DispatcherLoadMonitor() : null;
 
-        // Unbounded so ScheduleKey never fails: at most one entry per active key can be queued,
-        // and messages themselves live in the per-key queues, so this adds no unbounded memory.
-        // Backpressure is out of scope by design (see HANDOFF: enqueue is non-blocking).
-        _readyKeys = Channel.CreateUnbounded<ReadyKey>(
+        // At most one ready entry per active key. Messages stay in the per-key FIFO.
+        _readyKeys = Channel.CreateUnbounded<KeyState>(
             new UnboundedChannelOptions
             {
                 SingleReader = false,
@@ -133,7 +106,7 @@ public sealed class KeyedOrderedDispatcher<TKey, TMessage> : IAsyncDisposable
 
             Volatile.Write(ref _handler, handler);
             _started = true;
-            Volatile.Write(ref _accepting, true);
+            Volatile.Write(ref _admission, 0);
             Volatile.Write(ref _desiredWorkerCount, _options.Parallelism);
             _loadMonitor?.Start();
 
@@ -159,7 +132,7 @@ public sealed class KeyedOrderedDispatcher<TKey, TMessage> : IAsyncDisposable
         var readyKeyCount = Volatile.Read(ref _readyKeyCount);
 
         return new KeyedDispatcherStats(
-            Interlocked.Read(ref _pendingMessages),
+            PendingMessages,
             Interlocked.Read(ref _completedMessages),
             Volatile.Read(ref _states).Count,
             workerCount,
@@ -171,7 +144,7 @@ public sealed class KeyedOrderedDispatcher<TKey, TMessage> : IAsyncDisposable
             IsSaturated(workerCount, busyWorkers, readyKeyCount),
             Interlocked.Read(ref _scaleUpCount),
             Interlocked.Read(ref _scaleDownCount),
-            Volatile.Read(ref _accepting) && !Volatile.Read(ref _disposed))
+            Accepting && !Volatile.Read(ref _disposed))
         {
             ActiveKeyCount = Volatile.Read(ref _activeKeyCount),
             AverageBusyWorkers = Volatile.Read(ref _averageBusyWorkers),
@@ -181,56 +154,92 @@ public sealed class KeyedOrderedDispatcher<TKey, TMessage> : IAsyncDisposable
         };
     }
 
-    public void Enqueue(TKey key, TMessage message, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Register a stable key while accepting messages. Cache the returned writer
+    /// to skip subsequent key lookups. Binding does not reserve future writes.
+    /// </summary>
+    public Writer GetWriter(TKey key)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-
-        Interlocked.Increment(ref _pendingMessages);
-
+        Reserve(default);
         try
         {
-            if (!Volatile.Read(ref _accepting) || Volatile.Read(ref _disposed))
-            {
-                throw new InvalidOperationException("The dispatcher is not accepting new messages.");
-            }
+            return new Writer(this, key);
+        }
+        finally
+        {
+            ReleaseReservation();
+        }
+    }
 
+    /// <summary>
+    /// Shares the single producer queue with all direct calls and other writers
+    /// for equal keys. Serialize these calls together, including across threads.
+    /// </summary>
+    public sealed class Writer
+    {
+        private readonly KeyedOrderedDispatcher<TKey, TMessage> _dispatcher;
+        private readonly TKey _key;
+        private readonly KeyState _state;
+
+        internal Writer(KeyedOrderedDispatcher<TKey, TMessage> dispatcher, TKey key)
+        {
+            _dispatcher = dispatcher;
+            _key = key;
+            _state = dispatcher.GetOrCreateState(key);
+        }
+
+        /// <summary>Serialize with every other write for an equal key, including direct calls.</summary>
+        public void Enqueue(TMessage message, CancellationToken cancellationToken = default) =>
+            _dispatcher.EnqueueCore(_state, _key, message, cancellationToken);
+    }
+
+    /// <summary>
+    /// Enqueue from the sole current producer for this key. Do not overlap with
+    /// another write for an equal key, including calls through a bound writer.
+    /// </summary>
+    public void Enqueue(TKey key, TMessage message, CancellationToken cancellationToken = default) =>
+        EnqueueCore(null, key, message, cancellationToken);
+
+    private void EnqueueCore(KeyState? state, TKey key, TMessage message, CancellationToken cancellationToken)
+    {
+        Reserve(cancellationToken);
+        try
+        {
             cancellationToken.ThrowIfCancellationRequested();
-
-            var state = GetOrCreateState(key);
-            var shouldSchedule = false;
-
-            // Write-then-count ordering matters: the queue write stays outside the gate to keep
-            // the critical section short, so UnreservedMessages only ever lags the queue, never
-            // leads it. ProcessKey reserves at most UnreservedMessages entries, so a reserved
-            // TryRead cannot come up empty. FIFO per key holds because concurrent Enqueue calls
-            // for the same key are racing anyway — any interleaving of them is a valid order.
-            if (!state.Queue.Writer.TryWrite(message))
-            {
-                throw new InvalidOperationException("Failed to enqueue the message into the key channel.");
-            }
-
-            using (state.Acquire())
-            {
-                state.UnreservedMessages++;
-
-                if (!state.Active)
-                {
-                    state.Active = true;
-                    Interlocked.Increment(ref _activeKeyCount);
-                    shouldSchedule = true;
-                }
-            }
-
-            if (shouldSchedule)
-            {
-                ScheduleKey(key);
-            }
+            state ??= GetOrCreateState(key);
+            state.Messages.Enqueue(message);
         }
         catch
         {
-            RollbackPendingMessage();
+            ReleaseReservation();
             throw;
         }
+
+        // A zero-to-one transition acquires ownership from the last consumer.
+        // Credits cover the current batch until all callbacks have returned.
+        if (Interlocked.Increment(ref state.Credits) == 1)
+        {
+            // No consumer can claim this state until we publish it.
+            state.ActivationKey = key;
+            Interlocked.Increment(ref _activeKeyCount);
+            ScheduleKey(state);
+        }
+    }
+
+    private void Reserve(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        long admitted = Volatile.Read(ref _admission);
+        while (admitted is >= 0 and < long.MaxValue)
+        {
+            long observed = Interlocked.CompareExchange(ref _admission, admitted + 1, admitted);
+            if (observed == admitted)
+                return;
+            admitted = observed;
+        }
+        if (admitted == long.MaxValue)
+            throw new OverflowException("Dispatcher reservation limit reached.");
+        throw new InvalidOperationException("The dispatcher is not accepting new messages.");
     }
 
     public void Complete()
@@ -245,8 +254,7 @@ public sealed class KeyedOrderedDispatcher<TKey, TMessage> : IAsyncDisposable
             }
 
             _completed = true;
-            Volatile.Write(ref _accepting, false);
-            shouldCompleteWorkQueue = Interlocked.Read(ref _pendingMessages) == 0;
+            shouldCompleteWorkQueue = Interlocked.Or(ref _admission, Closed) == 0;
         }
 
         if (shouldCompleteWorkQueue)
@@ -273,7 +281,7 @@ public sealed class KeyedOrderedDispatcher<TKey, TMessage> : IAsyncDisposable
 
             _completed = true;
             Volatile.Write(ref _disposed, true);
-            Volatile.Write(ref _accepting, false);
+            Interlocked.Or(ref _admission, Closed);
 
             lock (_workersLock)
             {
@@ -309,8 +317,7 @@ public sealed class KeyedOrderedDispatcher<TKey, TMessage> : IAsyncDisposable
 
             while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
             {
-                if (Volatile.Read(ref _disposed) ||
-                    (!Volatile.Read(ref _accepting) && Interlocked.Read(ref _pendingMessages) == 0))
+                if (IsTerminalDrain())
                 {
                     return;
                 }
@@ -347,7 +354,7 @@ public sealed class KeyedOrderedDispatcher<TKey, TMessage> : IAsyncDisposable
                 Volatile.Read(ref _activeKeyCount),
                 Volatile.Read(ref _readyKeyCount),
                 Interlocked.Read(ref _completedMessages),
-                _readyKeys.Reader.TryPeek(out var oldest) ? oldest.ReadyTimestamp : null);
+                _readyKeys.Reader.TryPeek(out var oldest) ? Volatile.Read(ref oldest.ReadyTimestamp) : null);
             var result = scalingPolicy.Observe(snapshot);
 
             Volatile.Write(ref _averageBusyWorkers, scalingPolicy.AverageBusyWorkers);
@@ -407,7 +414,7 @@ public sealed class KeyedOrderedDispatcher<TKey, TMessage> : IAsyncDisposable
                     return;
                 }
 
-                while (_readyKeys.Reader.TryRead(out var readyKey))
+                while (_readyKeys.Reader.TryRead(out var state))
                 {
                     Interlocked.Decrement(ref _readyKeyCount);
                     Interlocked.Increment(ref _busyWorkers);
@@ -419,7 +426,7 @@ public sealed class KeyedOrderedDispatcher<TKey, TMessage> : IAsyncDisposable
 
                     try
                     {
-                        shouldReschedule = ProcessKey(readyKey.Key, cancellationToken);
+                        shouldReschedule = ProcessKey(state, cancellationToken);
                     }
                     finally
                     {
@@ -432,7 +439,7 @@ public sealed class KeyedOrderedDispatcher<TKey, TMessage> : IAsyncDisposable
 
                     if (shouldReschedule)
                     {
-                        ScheduleKey(readyKey.Key);
+                        ScheduleKey(state);
                     }
 
                     if (TryClaimRetirement(registration))
@@ -599,26 +606,16 @@ public sealed class KeyedOrderedDispatcher<TKey, TMessage> : IAsyncDisposable
         }
     }
 
-    private bool ProcessKey(TKey key, CancellationToken cancellationToken)
+    private bool ProcessKey(KeyState state, CancellationToken cancellationToken)
     {
-        if (!Volatile.Read(ref _states).TryGetValue(key, out var state))
+        var key = state.ActivationKey;
+        int count = (int)Math.Min(Volatile.Read(ref state.Credits), _options.KeyBatchSize);
+        bool reschedule = false;
+        for (int i = 0; i < count; i++)
         {
-            return false;
-        }
+            if (!state.Messages.TryDequeue(out var message))
+                throw new InvalidOperationException("A published message is missing.");
 
-        var processedMessages = 0;
-        var reservedMessages = 0;
-
-        using (state.Acquire())
-        {
-            reservedMessages = Math.Min(state.UnreservedMessages, _options.KeyBatchSize);
-            state.UnreservedMessages -= reservedMessages;
-        }
-
-        // Drain the reserved batch outside the lock. The Active flag guarantees one consumer
-        // even though concurrent producers may enqueue to the per-key channel.
-        while (processedMessages < reservedMessages && state.Queue.Reader.TryRead(out var message))
-        {
             try
             {
                 var handler = Volatile.Read(ref _handler) ??
@@ -635,28 +632,21 @@ public sealed class KeyedOrderedDispatcher<TKey, TMessage> : IAsyncDisposable
             }
             finally
             {
-                MarkProcessingAttemptCompleted();
-            }
-
-            processedMessages++;
-        }
-
-        var shouldReschedule = false;
-
-        using (state.Acquire())
-        {
-            if (state.UnreservedMessages > 0)
-            {
-                shouldReschedule = true;
-            }
-            else
-            {
-                state.Active = false;
-                Interlocked.Decrement(ref _activeKeyCount);
+                Interlocked.Increment(ref _completedMessages);
+                if (i + 1 == count)
+                {
+                    // Zero hands the cursor to the next producer. Do not clear
+                    // ActivationKey afterwards: it may already be replaced.
+                    // Otherwise publish the cursor via the ready channel.
+                    reschedule = Interlocked.Add(ref state.Credits, -count) != 0;
+                    if (!reschedule)
+                        Interlocked.Decrement(ref _activeKeyCount);
+                }
+                ReleaseReservation();
             }
         }
 
-        return shouldReschedule;
+        return reschedule;
     }
 
     private KeyState GetOrCreateState(TKey key)
@@ -692,15 +682,15 @@ public sealed class KeyedOrderedDispatcher<TKey, TMessage> : IAsyncDisposable
         }
     }
 
-    private void ScheduleKey(TKey key)
+    private void ScheduleKey(KeyState state)
     {
         Interlocked.Increment(ref _readyKeyCount);
 
-        // The channel is unbounded, so TryWrite only fails after the writer is completed
-        // (pending drained to zero after Complete, or dispose). Either way workers are done
-        // with this key; just roll back the counter.
-        if (!_readyKeys.Writer.TryWrite(new ReadyKey(key,
-                _scalingPolicy is null ? 0 : Stopwatch.GetTimestamp())))
+        if (_scalingPolicy is not null)
+            Volatile.Write(ref state.ReadyTimestamp, Stopwatch.GetTimestamp());
+
+        // Only forced disposal can close the channel with outstanding credits.
+        if (!_readyKeys.Writer.TryWrite(state))
         {
             Interlocked.Decrement(ref _readyKeyCount);
         }
@@ -734,7 +724,7 @@ public sealed class KeyedOrderedDispatcher<TKey, TMessage> : IAsyncDisposable
         var readyKeyCount = Volatile.Read(ref _readyKeyCount);
 
         return new DispatcherScalingStats(
-            Interlocked.Read(ref _pendingMessages),
+            PendingMessages,
             Interlocked.Read(ref _completedMessages),
             workerCount,
             Volatile.Read(ref _desiredWorkerCount),
@@ -745,7 +735,7 @@ public sealed class KeyedOrderedDispatcher<TKey, TMessage> : IAsyncDisposable
             IsSaturated(workerCount, busyWorkers, readyKeyCount),
             Interlocked.Read(ref _scaleUpCount),
             Interlocked.Read(ref _scaleDownCount),
-            Volatile.Read(ref _accepting) && !Volatile.Read(ref _disposed))
+            Accepting && !Volatile.Read(ref _disposed))
         {
             AverageBusyWorkers = Volatile.Read(ref _averageBusyWorkers),
             QueueWaitMilliseconds = Volatile.Read(ref _readyKeyWaitMilliseconds),
@@ -801,45 +791,29 @@ public sealed class KeyedOrderedDispatcher<TKey, TMessage> : IAsyncDisposable
         }
     }
 
-    private void MarkProcessingAttemptCompleted()
+    private void ReleaseReservation()
     {
-        Interlocked.Increment(ref _completedMessages);
-        DecrementPendingMessage();
-    }
-
-    private void RollbackPendingMessage()
-    {
-        DecrementPendingMessage();
-    }
-
-    private void DecrementPendingMessage()
-    {
-        var remaining = Interlocked.Decrement(ref _pendingMessages);
-
-        if (remaining == 0 &&
-            Volatile.Read(ref _completed) &&
-            !Volatile.Read(ref _accepting) &&
-            !Volatile.Read(ref _disposed))
-        {
+        if (Interlocked.Decrement(ref _admission) == Closed)
             FinishGracefulDrain();
-        }
     }
 
     private void FinishGracefulDrain()
     {
-        lock (_workersLock)
+        lock (_lifetimeLock)
         {
-            Volatile.Write(ref _desiredWorkerCount, 0);
+            if (_disposed)
+                return;
+            lock (_workersLock)
+            {
+                Volatile.Write(ref _desiredWorkerCount, 0);
+            }
+            _scaleCts.Cancel();
+            _readyKeys.Writer.TryComplete();
         }
-        _scaleCts.Cancel();
-        _readyKeys.Writer.TryComplete();
     }
 
-    private bool IsTerminalDrain()
-    {
-        return Volatile.Read(ref _disposed) ||
-            (!Volatile.Read(ref _accepting) && Interlocked.Read(ref _pendingMessages) == 0);
-    }
+    private bool IsTerminalDrain() =>
+        Volatile.Read(ref _disposed) || Volatile.Read(ref _admission) == Closed;
 
     private static bool IsSaturated(int workerCount, int busyWorkers, long readyWorkItemCount)
     {

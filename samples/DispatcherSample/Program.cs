@@ -28,9 +28,12 @@ await using var dispatcher = new KeyedOrderedDispatcher<string, MessageEnvelope>
 
 dispatcher.Start(handler);
 
+// One producer loop owns all writes, including direct calls for equal keys.
+var hotA = dispatcher.GetWriter("hot-a");
+
 for (var i = 1; i <= 12; i++)
 {
-    dispatcher.Enqueue("hot-a", new MessageEnvelope(i, 100));
+    hotA.Enqueue(new MessageEnvelope(i, 100));
     dispatcher.Enqueue("hot-b", new MessageEnvelope(i, 100));
     dispatcher.Enqueue("cold-c", new MessageEnvelope(i, 40));
 }
