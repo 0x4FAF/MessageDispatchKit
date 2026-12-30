@@ -5,6 +5,8 @@
 两者共用的 worker 生命周期语义不变：
 正在执行的 handler 不会因为缩容被取消，同 key 始终串行，完成排空后 worker 数归零。
 
+使用 `KeyedOrderedDispatcher` 时，调用方须串行执行同一等值 Key 的所有写入，包括直接 `Enqueue` 和任意绑定 Writer。不同 Key 可以并发写入，同 Key 更换生产者时须同步交接。扩缩容只改变消费端并行度。参见[调度模型与绑定示例](../HANDOFF.md#keyedordereddispatcher)。
+
 ## 配置
 
 ```csharp

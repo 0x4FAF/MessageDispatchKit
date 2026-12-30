@@ -23,6 +23,8 @@ src/MessageDispatching/
   DispatcherLoadMonitor.cs
   WorkerRegistration.cs
   KeyedOrderedDispatcher.cs
+  SegmentedSpscQueue.cs
+  SpscRingBuffer.cs
   MessageDispatcher.cs
 
 samples/DispatcherSample/
@@ -33,6 +35,7 @@ tests/MessageDispatching.Tests/
   DispatcherOptionsTests.cs
   LoadMatchingScalingPolicyTests.cs
   KeyedOrderedDispatcherTests.cs
+  KeyedOrderedWriterTests.cs
   MessageDispatcherTests.cs
 
 benchmarks/MessageDispatching.ScalingBenchmarks/
@@ -44,33 +47,15 @@ benchmarks/MessageDispatching.ScalingBenchmarks/
 
 ### 调度模型
 
-不要使用固定 hash 分区：
+**调用方必须串行写入同一个等值 Key。** 这项约束覆盖直接 `Enqueue`、所有绑定的 Writer 和相等但不同的 Key 实例。写入不能重叠或重入。不同 Key 可以并发写入。更换生产者线程时必须同步交接，例如先 await 前一位生产者完成，再开始下一位。已有多路输入写同一 Key 的调用方须在上游汇合或自行同步。调度器没有同 Key 写锁，也不会检测违规写入。
 
-```text
-hash(key) % partitionCount -> 固定 worker
-```
+每个 Key 使用一条分段 SPSC 队列。写入消息后原子增加 `Credits`，仅从 0 变为 1 时记录激活实例，并把 `KeyState` 直接写入共享就绪 Channel。worker 每轮按轮首额度和 `KeyBatchSize` 的较小值逐条处理。额度包含正在处理的消息，批末统一扣除。有积压就把状态送回队尾，归零则由下次写入重新激活。一个 Key 可在批间更换 worker，回调保持串行。
 
-固定分区会让碰撞到同一分区的热点 key 被迫串行。当前实现使用：
-
-```text
-每个 key 一个 SingleReader=true / SingleWriter=false channel
-每个 active key 至多一个全局 ready token
-全局 worker pool
-同一时刻一个 key 至多一个 consumer
-```
-
-`KeyState.Active` 保证同 key 不会并发消费。`UnreservedMessages` 在 CAS gate 内维护，worker 每次预留最多 `KeyBatchSize` 条消息，再在 gate 外调用 handler。batch 完成后，有剩余消息的 key 会重新进入 ready-key channel。
-
-`_states` 是 copy-on-write `FrozenDictionary`：已知 key 热路径无锁读取，首次出现新 key 时才加锁重建并发布快照。当前不会移除 key 状态。
+已注册 Key 通过 `FrozenDictionary` 快照无锁查找。未命中时在注册锁内复查、复制映射并原子发布新快照，已有 `KeyState` 引用保持不变。绑定 Writer 和消费端均跳过重复查表。首次注册成本随 Key 数量增长，状态常驻，适合稳定、可控的 Key 集合。请保持键的哈希和相等性稳定，避免把持续增长的请求 ID 当作 Key。
 
 ### 顺序语义
 
-保证：
-
-```text
-同一 key 的 channel 接受顺序 == handler 开始处理顺序
-同一 key 永远不会同时由两个 worker 执行
-```
+同 Key 消息按串行入队顺序调用 handler。每次激活期间，`Handle` 和 `HandleError` 收到触发本次激活的 Key 实例。队列排空后，下一次写入决定新的实例。仅调用 `GetWriter` 不会激活 Key。
 
 不保证不同 key 的全局顺序，也不保证 handler 自己启动的 fire-and-forget 副作用顺序。需要顺序语义的操作必须在同步 handler 返回前完成。
 
@@ -95,9 +80,14 @@ await using var dispatcher = new KeyedOrderedDispatcher<long, UserEvent>(
     });
 
 dispatcher.Start(new UserEventHandler());
-dispatcher.Enqueue(userId, userEvent, ct);
+var writer = dispatcher.GetWriter(userId);
+writer.Enqueue(firstEvent, ct);
+dispatcher.Enqueue(userId, secondEvent, ct);
+writer.Enqueue(thirdEvent, ct);
 await dispatcher.CompleteAsync(ct);
 ```
+
+`GetWriter` 在 Start 后、停止接收前调用，可预注册或晚注册。绑定会计入 `KeyCount`，不会增加完成消息数。绑定不预留后续写入资格，每次写入仍检查取消和关闭状态。完整可运行示例见 [DispatcherSample](samples/DispatcherSample/Program.cs)。
 
 ## MessageDispatcher
 
@@ -186,7 +176,7 @@ ScaleObserver = change =>
 
 ## 入队、背压与生命周期
 
-两个 dispatcher 都使用 unbounded channel，`Enqueue` 同步且无背压。高峰积压由内存承接；需要限流时应在 dispatcher 外实现。
+两个 dispatcher 的 `Enqueue` 都同步且无背压。Keyed 消息积压在每个 Key 的分段队列中，普通消息积压在无界 Channel 中。高峰积压由内存承接，需要限流时应在 dispatcher 外实现。
 
 正常关闭：
 
@@ -197,13 +187,15 @@ await dispatcher.CompleteAsync(ct);
 
 `Complete()` 停止接收新消息，但 accepted backlog 排空前 controller 仍可扩容。pending 归零后 desired 设为零、停止 controller、完成 channel，worker 正常退出。
 
+Keyed 调度器会等待已获准的入队或绑定完成，失败时回滚预留。因此 `PendingMessages` 的实时快照可能短暂包含注册中的预留。取消 `CompleteAsync(ct)` 只取消本次等待，之后仍可再次等待排空。
+
 强制释放：
 
 ```csharp
 await dispatcher.DisposeAsync();
 ```
 
-会停止接收并取消 worker，适用于服务停止或异常退出。
+会停止接收并取消 worker，适用于服务停止或异常退出。需要完整处理积压时，请先等待 `CompleteAsync` 成功完成。
 
 ## 错误处理
 
